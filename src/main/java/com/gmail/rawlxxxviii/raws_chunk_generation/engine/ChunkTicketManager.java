@@ -12,7 +12,7 @@ import java.util.*;
 
 public class ChunkTicketManager {
     private static final int TICKET_RADIUS = 1;
-    private static final long TICKET_TIMEOUT_TICKS = 200L;
+    private static final long TICKET_TIMEOUT_TICKS = 600L;
 
     private static final TicketType<ChunkPos> PREGEN_TICKET = TicketType.create(
         "raws_chunk_generation:pregen",

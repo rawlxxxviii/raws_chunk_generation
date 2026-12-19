@@ -18,12 +18,21 @@ import net.minecraftforge.fml.common.Mod;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 @Mod.EventBusSubscriber(modid = RawsChunkGenerationMod.MODID, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public class GenerationScheduler {
 
+    private static final int CHECK_INTERVAL_TICKS = 5;
+    private static final int REQUIRED_IDLE_STREAK = 2;
     private static final int DIMENSION_ROTATION_TICKS = 20 * 60 * 60;
+
+    private static final Map<ResourceKey<Level>, Integer> LAST_CHUNK_MAP_SIZE = new HashMap<>();
+    private static final Map<ResourceKey<Level>, Integer> IDLE_STREAK = new HashMap<>();
+    private static final Map<ResourceKey<Level>, Integer> LAST_CHECK_TICK = new HashMap<>();
+    private static final Map<ResourceKey<Level>, Boolean> LAST_CHECK_READY = new HashMap<>();
 
     private static double chunkBudget = 0.0;
     private static int roundRobinPlayerIndex = 0;
@@ -31,21 +40,21 @@ public class GenerationScheduler {
     private static @Nullable ResourceKey<Level> currentOfflineDimension = null;
     private static int offlineDimensionTicks = 0;
 
+
     @SubscribeEvent
     public static void onServerTick(TickEvent.ServerTickEvent event) {
-        if (
-            event.phase != TickEvent.Phase.END
-        ) return;
+        if (event.phase != TickEvent.Phase.END) return;
 
         MinecraftServer server = event.getServer();
-        if (
-            !ServerConfig.isLoaded()
-            || server.getTickCount() < 100
-        ) {
+        if (!ServerConfig.isLoaded() || server.getTickCount() < 100) {
             return;
         }
 
         ChunkTicketManager.cleanupCompletedTickets(server);
+
+        if (server.getTickCount() % CHECK_INTERVAL_TICKS != 0) {
+            return;
+        }
 
         List<ServerPlayer> onlinePlayers = ServerPlayerUtil.getEffectiveOnlinePlayers(server);
         if (!onlinePlayers.isEmpty()) {
@@ -54,6 +63,33 @@ public class GenerationScheduler {
             tickOfflineActivatedAreas(server);
         }
     }
+
+    private static boolean isMinecraftReadyForTickets(ServerLevel level) {
+        ResourceKey<Level> dim = level.dimension();
+        int tick = level.getServer().getTickCount();
+
+        Integer lastTick = LAST_CHECK_TICK.put(dim, tick);
+        if (lastTick != null && lastTick == tick) {
+            return LAST_CHECK_READY.getOrDefault(dim, false);
+        }
+
+        int currentSize = level.getChunkSource().chunkMap.size();
+        Integer prevSize = LAST_CHUNK_MAP_SIZE.put(dim, currentSize);
+
+        boolean ready;
+        if (prevSize == null || currentSize != prevSize) {
+            IDLE_STREAK.put(dim, 0);
+            ready = false;
+        } else {
+            int streak = IDLE_STREAK.getOrDefault(dim, 0) + 1;
+            IDLE_STREAK.put(dim, streak);
+            ready = streak >= REQUIRED_IDLE_STREAK;
+        }
+
+        LAST_CHECK_READY.put(dim, ready);
+        return ready;
+    }
+
 
     private static void tickOnlineBuffer(List<ServerPlayer> players) {
         int radius = ServerConfig.INSTANCE.GENERATION_BUFFER_RADIUS.get();
@@ -65,15 +101,14 @@ public class GenerationScheduler {
             return;
         }
 
-        double chunksPerTick = speedCps / 20.0;
-        chunkBudget = Math.min(Math.max(1.0, chunksPerTick), chunkBudget + chunksPerTick);
+        double chunksPerCheck = (speedCps / 20.0) * CHECK_INTERVAL_TICKS;
+        chunkBudget = Math.min(Math.max(1.0, chunksPerCheck), chunkBudget + chunksPerCheck);
 
         while (chunkBudget >= 1.0 && ChunkTicketManager.getTotalActiveTickets() < maxTickets) {
             ChunkPos queued = tryQueueForNextPlayer(players, radius);
             if (queued != null) {
                 chunkBudget -= 1.0;
             } else {
-                chunkBudget = 0.0;
                 break;
             }
         }
@@ -90,6 +125,7 @@ public class GenerationScheduler {
                 continue;
             }
             if (!ServerConfig.isDimensionEnabled(level.dimension())) continue;
+            if (!isMinecraftReadyForTickets(level)) continue;
 
             ChunkPos playerChunk = player.chunkPosition();
             ChunkPos nextChunk = CircleChunkFinder.findNextChunkInCircle(
@@ -146,10 +182,17 @@ public class GenerationScheduler {
             return;
         }
 
-        double chunksPerTick = speedCps / 20.0;
-        chunkBudget = Math.min(Math.max(1.0, chunksPerTick), chunkBudget + chunksPerTick);
+        if (!isMinecraftReadyForTickets(targetLevel)) {
+            return;
+        }
+
+        double chunksPerCheck = (speedCps / 20.0) * CHECK_INTERVAL_TICKS;
+        chunkBudget = Math.min(Math.max(1.0, chunksPerCheck), chunkBudget + chunksPerCheck);
 
         while (chunkBudget >= 1.0 && ChunkTicketManager.getTotalActiveTickets() < maxTickets) {
+            if (!isMinecraftReadyForTickets(targetLevel)) {
+                break;
+            }
             ChunkPos nextChunk = activityData.findBestOfflineChunkInDimension(currentOfflineDimension, radius);
             if (nextChunk != null) {
                 ChunkTicketManager.queueTicket(targetLevel, nextChunk);
@@ -168,6 +211,10 @@ public class GenerationScheduler {
         roundRobinPlayerIndex = 0;
         currentOfflineDimension = null;
         offlineDimensionTicks = 0;
+        LAST_CHUNK_MAP_SIZE.clear();
+        IDLE_STREAK.clear();
+        LAST_CHECK_TICK.clear();
+        LAST_CHECK_READY.clear();
         ChunkTicketManager.clearAllTickets(event.getServer());
     }
 }
